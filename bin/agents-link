@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Idempotently wire canonical ~/.agents/ customizations into Antigravity, Claude Code, OpenCode, and Pi.
+
+Zero external dependencies (Python 3 stdlib only).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+AGENTS_DIR = HOME / ".agents"
+GLOBAL_MD = AGENTS_DIR / "GLOBAL.md"
+MACHINE_MD = AGENTS_DIR / "MACHINE.md"
+RENDERED_GLOBAL_MD = AGENTS_DIR / ".rendered" / "GLOBAL.md"
+SKILLS_DIR = AGENTS_DIR / "skills"
+COMMANDS_DIR = AGENTS_DIR / "commands"
+CUSTOM_AGENTS_DIR = AGENTS_DIR / "agents"
+PI_TOOLS_DIR = AGENTS_DIR / "tools" / "pi"
+MANIFEST_PATH = AGENTS_DIR / ".agents-link-manifest.json"
+
+BEGIN_MARK = "<!-- BEGIN SHARED GLOBAL.md (managed by agents-link) -->"
+END_MARK = "<!-- END SHARED GLOBAL.md -->"
+
+# Manual-only skills in ~/.agents/skills/ that should also get direct /<name>
+# slash-command wrappers in Pi and OpenCode (Claude Code & Antigravity already
+# expose ~/.agents/skills/<name> as /<name>).
+SLASH_SHIM_SKILLS: tuple[str, ...] = ("afk", "learn-skill")
+
+
+def _parse_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        if val[0] == '"':
+            try:
+                return json.loads(val)
+            except json.JSONDecodeError:
+                return val[1:-1]
+        return val[1:-1].replace("''", "'")
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    return val
+
+
+def _parse_yaml_subset(block: str) -> dict[str, Any]:
+    """Parse simple YAML frontmatter (scalars, folded/literal blocks, flat lists)."""
+    meta: dict[str, Any] = {}
+    lines = block.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+):(?:\s*(.*))?$", line)
+        if not m:
+            i += 1
+            continue
+        key, rest = m.group(1), (m.group(2) or "").strip()
+        i += 1
+        if rest in (">-", ">", "|-", "|"):
+            chunks: list[str] = []
+            while i < len(lines) and (lines[i].startswith((" ", "\t")) or not lines[i].strip()):
+                chunks.append(lines[i].strip())
+                i += 1
+            while chunks and chunks[-1] == "":
+                chunks.pop()
+            if rest.startswith(">"):
+                meta[key] = " ".join(c for c in chunks if c)
+            else:
+                meta[key] = "\n".join(chunks)
+        elif rest == "":
+            items: list[Any] = []
+            while i < len(lines):
+                lm = re.match(r"^[ \t]+-\s+(.*)$", lines[i])
+                if lm:
+                    items.append(_parse_scalar(lm.group(1)))
+                    i += 1
+                elif not lines[i].strip():
+                    i += 1
+                else:
+                    break
+            meta[key] = items if items else ""
+        else:
+            meta[key] = _parse_scalar(rest)
+    return meta
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    normalized = text.replace("\r\n", "\n")
+    m = re.match(r"^---\n(.*?)\n---\n?(.*)", normalized, re.S)
+    if not m:
+        return {}, normalized
+    return _parse_yaml_subset(m.group(1)), m.group(2).lstrip("\n")
+
+
+def yaml_scalar(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def load_manifest() -> dict[str, list[str]]:
+    if MANIFEST_PATH.is_file():
+        try:
+            data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    "commands": list(data.get("commands", [])),
+                    "skill_commands": list(data.get("skill_commands", [])),
+                    "agents": list(data.get("agents", [])),
+                    "opencode_denied_skills": list(data.get("opencode_denied_skills", [])),
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {"commands": [], "skill_commands": [], "agents": [], "opencode_denied_skills": []}
+
+
+def save_manifest(manifest: dict[str, list[str]]) -> None:
+    write_if_changed(MANIFEST_PATH, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+
+def ensure_symlink(link: Path, target: str) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        if os.readlink(link) == target:
+            return
+        link.unlink()
+    elif link.is_dir():
+        shutil.rmtree(link)
+    elif link.exists():
+        link.unlink()
+    link.symlink_to(target)
+
+
+def write_if_changed(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and not path.is_symlink() and path.read_text(encoding="utf-8") == content:
+        return
+    if path.is_symlink():
+        path.unlink()
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(path)
+
+
+def remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def render_global_md() -> str:
+    base = GLOBAL_MD.read_text(encoding="utf-8").strip()
+    if MACHINE_MD.is_file():
+        machine = MACHINE_MD.read_text(encoding="utf-8").strip()
+        if machine:
+            base = f"{base}\n\n{machine}"
+    rendered = base + "\n"
+    write_if_changed(RENDERED_GLOBAL_MD, rendered)
+    return base
+
+
+def wire_global_instructions() -> None:
+    shared_body = render_global_md()
+
+    # Antigravity, Claude Code, and OpenCode point at composed GLOBAL.md + MACHINE.md
+    ensure_symlink(HOME / ".gemini" / "config" / "AGENTS.md", "../../.agents/.rendered/GLOBAL.md")
+    ensure_symlink(HOME / ".claude" / "CLAUDE.md", "../.agents/.rendered/GLOBAL.md")
+    ensure_symlink(HOME / ".config" / "opencode" / "AGENTS.md", "../../.agents/.rendered/GLOBAL.md")
+
+    # Pi global rules: compose tools/pi/AGENTS.base.md (or preserve existing header) + fenced block
+    pi_agents = HOME / ".pi" / "agent" / "AGENTS.md"
+    block = f"{BEGIN_MARK}\n{shared_body}\n{END_MARK}\n"
+    pi_base = PI_TOOLS_DIR / "AGENTS.base.md"
+    if pi_base.is_file():
+        header = pi_base.read_text(encoding="utf-8").rstrip()
+        updated = f"{header}\n\n{block}" if header else block
+    elif pi_agents.exists():
+        existing = pi_agents.read_text(encoding="utf-8")
+        pattern = re.compile(re.escape(BEGIN_MARK) + r".*?" + re.escape(END_MARK) + r"\n?", re.S)
+        if pattern.search(existing):
+            updated = pattern.sub(block, existing)
+        else:
+            updated = existing.rstrip() + "\n\n" + block
+    else:
+        updated = block
+    write_if_changed(pi_agents, updated)
+
+
+def wire_pi_assets() -> None:
+    if not PI_TOOLS_DIR.is_dir():
+        return
+    for sub, target_sub in (
+        ("agents", HOME / ".pi" / "agent" / "agents"),
+        ("prompts", HOME / ".pi" / "agent" / "prompts"),
+        ("extensions", HOME / ".pi" / "agent" / "extensions"),
+    ):
+        src_dir = PI_TOOLS_DIR / sub
+        if not src_dir.is_dir():
+            continue
+        for item in sorted(src_dir.iterdir()):
+            if item.name == "__pycache__":
+                continue
+            ensure_symlink(target_sub / item.name, f"../../../.agents/tools/pi/{sub}/{item.name}")
+
+
+def wire_skills() -> None:
+    skill_names = sorted(
+        p.name for p in SKILLS_DIR.iterdir()
+        if p.is_dir() and (p / "SKILL.md").is_file()
+    )
+
+    # Antigravity: register ~/.agents/skills via skills.json
+    skills_json = HOME / ".gemini" / "config" / "skills.json"
+    write_if_changed(
+        skills_json,
+        json.dumps({"entries": [{"path": "~/.agents/skills"}]}, indent=2) + "\n",
+    )
+    # Remove redundant per-skill symlinks inside ~/.gemini/config/skills pointing into ~/.agents/skills
+    gemini_skills = HOME / ".gemini" / "config" / "skills"
+    if gemini_skills.is_dir():
+        for entry in gemini_skills.iterdir():
+            if entry.is_symlink() and ".agents/skills/" in os.readlink(entry):
+                entry.unlink()
+
+    # Claude Code: symlink each skill under ~/.claude/skills/<name>
+    claude_skills = HOME / ".claude" / "skills"
+    claude_skills.mkdir(parents=True, exist_ok=True)
+    for name in skill_names:
+        ensure_symlink(claude_skills / name, f"../../.agents/skills/{name}")
+    # Prune stale symlinks that pointed into ../../.agents/skills/
+    for entry in claude_skills.iterdir():
+        if entry.is_symlink() and os.readlink(entry).startswith("../../.agents/skills/"):
+            if entry.name not in skill_names:
+                entry.unlink()
+
+
+def wire_commands(prev_commands: list[str]) -> list[str]:
+    current_commands: list[str] = []
+    if COMMANDS_DIR.is_dir():
+        for cmd_file in sorted(COMMANDS_DIR.glob("*.md")):
+            name = cmd_file.stem
+            current_commands.append(name)
+            meta, body = parse_frontmatter(cmd_file.read_text(encoding="utf-8"))
+            desc = str(meta.get("description", f"Run /{name}")).strip()
+            hint = str(meta.get("argument-hint", "")).strip()
+
+            # Pi prompt template (~/.pi/agent/prompts/<name>.md)
+            pi_fm = f"---\ndescription: {yaml_scalar(desc)}\n"
+            if hint:
+                pi_fm += f"argument-hint: {yaml_scalar(hint)}\n"
+            pi_fm += "---\n"
+            pi_content = f"{pi_fm}{body.rstrip()}\n\nInput (if provided): ${{@:-none}}\n"
+            write_if_changed(HOME / ".pi" / "agent" / "prompts" / f"{name}.md", pi_content)
+
+            # Claude Code slash command (~/.claude/commands/<name>.md)
+            claude_fm = f"---\ndescription: {yaml_scalar(desc)}\n"
+            if hint:
+                claude_fm += f"argument-hint: {yaml_scalar(hint)}\n"
+            claude_fm += "disable-model-invocation: true\n---\n"
+            claude_content = f"{claude_fm}{body.rstrip()}\n\nInput (if provided): $ARGUMENTS\n"
+            write_if_changed(HOME / ".claude" / "commands" / f"{name}.md", claude_content)
+
+            # OpenCode slash command (~/.config/opencode/commands/<name>.md)
+            opencode_fm = f"---\ndescription: {yaml_scalar(desc)}\n---\n"
+            opencode_content = f"{opencode_fm}{body.rstrip()}\n\nInput (if provided): $ARGUMENTS\n"
+            write_if_changed(HOME / ".config" / "opencode" / "commands" / f"{name}.md", opencode_content)
+
+            # Antigravity explicit-only slash skill (~/.gemini/config/skills/<name>/SKILL.md)
+            agy_desc = f"Manual /{name} only. {desc}"
+            agy_content = (
+                f"---\nname: {name}\ndescription: {yaml_scalar(agy_desc)}\ndisable-model-invocation: true\n---\n\n"
+                f"{body.rstrip()}\n"
+            )
+            write_if_changed(HOME / ".gemini" / "config/skills" / name / "SKILL.md", agy_content)
+
+    for stale in sorted(set(prev_commands) - set(current_commands)):
+        remove_path(HOME / ".pi" / "agent" / "prompts" / f"{stale}.md")
+        remove_path(HOME / ".claude" / "commands" / f"{stale}.md")
+        remove_path(HOME / ".config" / "opencode" / "commands" / f"{stale}.md")
+        remove_path(HOME / ".gemini" / "config" / "skills" / stale)
+
+    return current_commands
+
+
+def wire_skill_commands(prev_skill_commands: list[str], existing_commands: list[str]) -> list[str]:
+    """Expose selected manual-only skills as direct /<name> commands in Pi and OpenCode."""
+    current: list[str] = []
+    reserved = set(existing_commands)
+    for name in SLASH_SHIM_SKILLS:
+        skill_md = SKILLS_DIR / name / "SKILL.md"
+        if name in reserved or not skill_md.is_file():
+            continue
+        current.append(name)
+        meta, body = parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+        desc = str(meta.get("description", f"Run /{name}")).strip()
+        resolved_body = re.sub(
+            r"\.\./([a-z0-9-]+/SKILL\.md)",
+            r"~/.agents/skills/\1",
+            body.rstrip(),
+        )
+
+        pi_content = (
+            f"---\ndescription: {yaml_scalar(desc)}\n---\n"
+            f"{resolved_body}\n\nInput (if provided): ${{@:-none}}\n"
+        )
+        write_if_changed(HOME / ".pi" / "agent" / "prompts" / f"{name}.md", pi_content)
+
+        opencode_content = (
+            f"---\ndescription: {yaml_scalar(desc)}\n---\n"
+            f"{resolved_body}\n\nInput (if provided): $ARGUMENTS\n"
+        )
+        write_if_changed(HOME / ".config" / "opencode" / "commands" / f"{name}.md", opencode_content)
+
+    for stale in sorted(set(prev_skill_commands) - set(current) - reserved):
+        remove_path(HOME / ".pi" / "agent" / "prompts" / f"{stale}.md")
+        remove_path(HOME / ".config" / "opencode" / "commands" / f"{stale}.md")
+
+    return current
+
+
+def wire_opencode_skill_denies(prev_denied: list[str]) -> list[str]:
+    """Deny Claude.ai synced skills in OpenCode so they do not bloat core/skill-guidance."""
+    oc_config_path = HOME / ".config" / "opencode" / "opencode.json"
+    if not oc_config_path.is_file():
+        return []
+
+    canonical_skills = {
+        p.name for p in SKILLS_DIR.iterdir()
+        if p.is_dir() and (p / "SKILL.md").is_file()
+    }
+    synced_root = HOME / ".claude" / "skills" / "synced"
+    synced_ids: set[str] = set()
+    if synced_root.is_dir():
+        for skill_md in synced_root.rglob("SKILL.md"):
+            sid = skill_md.parent.name
+            if sid and sid not in canonical_skills:
+                synced_ids.add(sid)
+
+    current_denied = sorted(synced_ids)
+    config = json.loads(oc_config_path.read_text(encoding="utf-8"))
+    existing_perms = list(config.get("permissions", [])) if isinstance(config.get("permissions"), list) else []
+
+    managed_resources = set(prev_denied) | set(current_denied)
+    preserved_perms = [
+        rule for rule in existing_perms
+        if not (
+            isinstance(rule, dict)
+            and rule.get("action") == "skill"
+            and rule.get("effect") == "deny"
+            and rule.get("resource") in managed_resources
+        )
+    ]
+    deny_rules = [
+        {"action": "skill", "resource": sid, "effect": "deny"}
+        for sid in current_denied
+    ]
+    new_perms = preserved_perms + deny_rules
+    if new_perms:
+        config["permissions"] = new_perms
+    else:
+        config.pop("permissions", None)
+
+    write_if_changed(oc_config_path, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+    return current_denied
+
+
+def wire_custom_agents(prev_agents: list[str]) -> list[str]:
+    current_agents: list[str] = []
+    if CUSTOM_AGENTS_DIR.is_dir():
+        for agent_file in sorted(CUSTOM_AGENTS_DIR.glob("*.md")):
+            meta, body = parse_frontmatter(agent_file.read_text(encoding="utf-8"))
+            name = str(meta.get("name", agent_file.stem)).strip()
+            current_agents.append(name)
+            desc = str(meta.get("description", f"Custom subagent {name}")).strip()
+
+            pi_tools = meta.get("pi-tools")
+            claude_tools = meta.get("claude-tools")
+            agy_tools = meta.get("agy-tools")
+            allow_nested = bool(meta.get("allow-nested-subagents", False))
+            inherit_skills = bool(meta.get("inherit-skills", True))
+
+            pi_lines = [
+                "---",
+                f"name: {name}",
+                f"description: {yaml_scalar(desc)}",
+                "advertise: true",
+            ]
+            if pi_tools:
+                pi_tools_str = ", ".join(pi_tools) if isinstance(pi_tools, list) else str(pi_tools)
+                pi_lines.append(f"tools: {pi_tools_str}")
+            pi_lines.extend([
+                f"allowNestedSubagents: {'true' if allow_nested else 'false'}",
+                "systemPromptMode: append",
+                "inheritProjectContext: true",
+                f"inheritSkills: {'true' if inherit_skills else 'false'}",
+                "defaultContext: fresh",
+                "---",
+            ])
+            pi_agent = "\n".join(pi_lines) + "\n\n" + body.rstrip() + "\n"
+            write_if_changed(HOME / ".pi" / "agent" / "agents" / f"{name}.md", pi_agent)
+
+            claude_lines = [
+                "---",
+                f"name: {name}",
+                f"description: {yaml_scalar(desc)}",
+            ]
+            if claude_tools:
+                claude_tools_str = ", ".join(claude_tools) if isinstance(claude_tools, list) else str(claude_tools)
+                claude_lines.append(f"tools: {claude_tools_str}")
+            claude_lines.append("---")
+            claude_agent = "\n".join(claude_lines) + "\n\n" + body.rstrip() + "\n"
+            write_if_changed(HOME / ".claude" / "agents" / f"{name}.md", claude_agent)
+
+            agy_lines = [
+                "---",
+                f"name: {name}",
+                f"description: {yaml_scalar(desc)}",
+            ]
+            if agy_tools:
+                tools_list = agy_tools if isinstance(agy_tools, list) else [t.strip() for t in str(agy_tools).split(",") if t.strip()]
+                agy_lines.append("tools:")
+                for t in tools_list:
+                    agy_lines.append(f"  - {t}")
+            agy_lines.extend([
+                "mainAgent: false",
+                "subagent: true",
+                "model: inherit",
+                "---",
+            ])
+            agy_agent = "\n".join(agy_lines) + "\n\n" + body.rstrip() + "\n"
+            write_if_changed(HOME / ".gemini" / "config" / "agents" / f"{name}.md", agy_agent)
+
+            oc_lines = [
+                "---",
+                f"name: {name}",
+                f"description: {yaml_scalar(desc)}",
+                "mode: subagent",
+            ]
+            oc_perms: list[dict[str, str]] = []
+            if not allow_nested:
+                oc_perms.append({"action": "subagent", "resource": "*", "effect": "deny"})
+            if not inherit_skills:
+                oc_perms.append({"action": "skill", "resource": "*", "effect": "deny"})
+            if oc_perms:
+                oc_lines.append("permissions:")
+                for rule in oc_perms:
+                    oc_lines.append(f"  - action: {rule['action']}")
+                    oc_lines.append(f"    resource: {yaml_scalar(rule['resource'])}")
+                    oc_lines.append(f"    effect: {rule['effect']}")
+            oc_lines.append("---")
+            oc_agent = "\n".join(oc_lines) + "\n\n" + body.rstrip() + "\n"
+            write_if_changed(HOME / ".config" / "opencode" / "agents" / f"{name}.md", oc_agent)
+
+    for stale in sorted(set(prev_agents) - set(current_agents)):
+        remove_path(HOME / ".pi" / "agent" / "agents" / f"{stale}.md")
+        remove_path(HOME / ".claude" / "agents" / f"{stale}.md")
+        remove_path(HOME / ".gemini" / "config" / "agents" / f"{stale}.md")
+        remove_path(HOME / ".config" / "opencode" / "agents" / f"{stale}.md")
+
+    return current_agents
+
+
+def main() -> None:
+    manifest = load_manifest()
+    wire_global_instructions()
+    wire_pi_assets()
+    wire_skills()
+    manifest["commands"] = wire_commands(manifest["commands"])
+    manifest["skill_commands"] = wire_skill_commands(manifest["skill_commands"], manifest["commands"])
+    manifest["agents"] = wire_custom_agents(manifest["agents"])
+    manifest["opencode_denied_skills"] = wire_opencode_skill_denies(manifest["opencode_denied_skills"])
+    save_manifest(manifest)
+    print("agents-link: wired Antigravity, Claude Code, OpenCode, and Pi successfully.")
+
+
+if __name__ == "__main__":
+    main()

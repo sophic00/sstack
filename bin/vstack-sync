@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AGENTS_DIR="${AGENTS_DIR:-$HOME/.agents}"
+
+if [[ -d "$AGENTS_DIR/.jj" ]]; then
+  jj -R "$AGENTS_DIR" git fetch
+  if [[ "$(jj -R "$AGENTS_DIR" log -r '@' --no-graph -T 'empty')" == "true" ]]; then
+    jj -R "$AGENTS_DIR" new 'main@origin'
+  else
+    echo "vstack-sync: fetched origin; working copy '@' is non-empty, skipping move." >&2
+  fi
+elif [[ -d "$AGENTS_DIR/.git" ]]; then
+  git -C "$AGENTS_DIR" pull --ff-only
+fi
+
+"$AGENTS_DIR/bin/agents-link"

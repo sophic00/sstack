@@ -1,0 +1,9 @@
+# Generated / machine-local files (never commit)
+.rendered/
+MACHINE.md
+.agents-link-manifest.json
+__pycache__/
+*.py[cod]
+*.bak
+*.bak.*
+.DS_Store

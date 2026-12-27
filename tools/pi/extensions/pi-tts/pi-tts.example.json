@@ -1,0 +1,16 @@
+{
+  "shortcut": "alt+r",
+  "stopShortcut": "alt+x",
+  "model": "hf://gradium/phonon-40m-en",
+  "lang": "en",
+  "quant": "q8_0",
+  "voice": "",
+  "speed": 1,
+  "auto": false,
+  "warm": true,
+  "maxChars": 0,
+  "announceCode": false,
+  "threads": 1,
+  "idleMinutes": 10,
+  "python": "uv"
+}
