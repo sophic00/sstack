@@ -1,4 +1,4 @@
-# Companion repos referenced by vstack and agent configs.
+# Companion repos referenced by sstack and agent configs.
 # Cloned/updated by atelier (chezmoi) bootstrap; optional items are gated in chezmoi data.
 
 [repos.pi-subagents]

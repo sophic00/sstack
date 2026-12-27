@@ -8,7 +8,7 @@ if [[ -d "$AGENTS_DIR/.jj" ]]; then
   if [[ "$(jj -R "$AGENTS_DIR" log -r '@' --no-graph -T 'empty')" == "true" ]]; then
     jj -R "$AGENTS_DIR" new 'main@origin'
   else
-    echo "vstack-sync: fetched origin; working copy '@' is non-empty, skipping move." >&2
+    echo "sstack-sync: fetched origin; working copy '@' is non-empty, skipping move." >&2
   fi
 elif [[ -d "$AGENTS_DIR/.git" ]]; then
   git -C "$AGENTS_DIR" pull --ff-only

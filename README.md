@@ -1,4 +1,4 @@
-# vstack
+# sstack
 
 Canonical, machine-agnostic agent stack shared across Antigravity, Claude Code, OpenCode, and Pi.
 
@@ -9,7 +9,7 @@ Canonical, machine-agnostic agent stack shared across Antigravity, Claude Code, 
 - `skills/`, `commands/`, `agents/` — single source of truth for all four harnesses.
 - `tools/pi/` — Pi-only base instructions, `general` agent, prompts, and extensions.
 - `bin/agents-link` — idempotent linker/compiler (Python 3 stdlib only, zero external deps).
-- `bin/vstack-sync` — pulls `vstack` (`jj` if colocated, else `git --ff-only`) and runs `agents-link`.
+- `bin/sstack-sync` — pulls `sstack` (`jj` if colocated, else `git --ff-only`) and runs `agents-link`.
 - `deps.toml` — companion repos (`pi-subagents`, `pi-bg-run`, optional `telemetry`).
 - `.rendered/` — generated combined `GLOBAL.md` (gitignored).
 
@@ -17,7 +17,7 @@ Canonical, machine-agnostic agent stack shared across Antigravity, Claude Code, 
 
 ```sh
 ~/.agents/bin/agents-link    # wire ~/.agents into Claude, OpenCode, Gemini/Antigravity, Pi
-~/.agents/bin/vstack-sync    # pull updates and re-link
+~/.agents/bin/sstack-sync    # pull updates and re-link
 ```
 
 Heavy commands in skills invoke `agent-run <cmd>`, whose per-machine implementation lives in `~/.local/bin/agent-run` (managed by `atelier` / chezmoi).
